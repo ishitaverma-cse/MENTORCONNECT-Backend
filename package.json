@@ -1,0 +1,32 @@
+{
+  "name": "mentorconnect-backend",
+  "version": "1.0.0",
+  "description": "a 1-on-1 mentor-student mentorship platform built with Node.js, Express.js, and MongoDB. Handles authentication, role-based authorization, session management, real-time communication, and WebRTC signaling.",
+  "main": "index.js",
+  "scripts": {
+  "start": "node server.js",
+  "dev": "nodemon server.js"
+},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ishitaverma-cse/MENTORCONNECT-Backend.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/ishitaverma-cse/MENTORCONNECT-Backend/issues"
+  },
+  "homepage": "https://github.com/ishitaverma-cse/MENTORCONNECT-Backend#readme",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}
