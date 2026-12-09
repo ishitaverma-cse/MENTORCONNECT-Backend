@@ -30,11 +30,42 @@ const io = new Server(httpServer, {
   },
 })
 
+// Socket.IO JWT Authentication
+io.use(async (socket, next) => {
+  try {
+    const accessToken = socket.handshake.auth?.accessToken
+
+    if (!accessToken) {
+      return next(new Error('Authentication required.'))
+    }
+
+    const { data: { user }, error } = await supabase.auth.getUser(accessToken)
+
+if (error || !user) {
+  console.error('Socket token verification error:', {
+    message: error?.message,
+    status: error?.status,
+    code: error?.code,
+  })
+
+  return next(new Error('Invalid or expired authentication token.'))
+}
+
+    socket.user = user
+
+    next()
+  } catch (error) {
+    console.error('Socket authentication failed:', error.message)
+    next(new Error('Socket authentication failed.'))
+  }
+})
+
+// Authenticated Socket Connections
 io.on('connection', (socket) => {
-  console.log(`Socket connected: ${socket.id}`)
+  console.log(`Authenticated socket connected: ${socket.user.id}`)
 
   socket.on('disconnect', () => {
-    console.log(`Socket disconnected: ${socket.id}`)
+    console.log(`Socket disconnected: ${socket.user.id}`)
   })
 })
 
