@@ -5,6 +5,7 @@ import { createServer } from 'http'
 import { Server } from 'socket.io'
 import { supabase } from './config/supabase.js'
 import sessionRoutes from './routes/sessionRoutes.js'
+import { createClient } from '@supabase/supabase-js'
 
 dotenv.config()
 
@@ -57,6 +58,23 @@ io.use(async (socket, next) => {
 
         socket.user = user
 
+        socket.supabase = createClient(
+            process.env.SUPABASE_URL,
+            process.env.SUPABASE_ANON_KEY,
+            {
+                global: {
+                    headers: {
+                        Authorization: `Bearer ${accessToken}`,
+                    },
+                },
+                auth: {
+                    persistSession: false,
+                    autoRefreshToken: false,
+                    detectSessionInUrl: false,
+                },
+            }
+        )
+
         next()
     } catch (error) {
         console.error('Socket authentication failed:', error.message)
@@ -67,6 +85,347 @@ io.use(async (socket, next) => {
 // Authenticated Socket Connections
 io.on('connection', (socket) => {
     console.log(`Authenticated socket connected: ${socket.user.id}`)
+
+    // Join an authorized collaborative workspace
+    socket.on('workspace:join', async ({ sessionId }, callback) => {
+        try {
+            if (
+                !sessionId ||
+                typeof sessionId !== 'string' ||
+                !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)
+            ) {
+                return callback?.({
+                    success: false,
+                    message: 'A valid session ID is required.',
+                })
+            }
+
+            const { data: session, error } = await socket.supabase
+                .from('sessions')
+                .select('id, mentor_id, student_id, status')
+                .eq('id', sessionId)
+                .single()
+
+            if (error || !session) {
+                return callback?.({
+                    success: false,
+                    message: 'Session not found or access denied.',
+                })
+            }
+
+            const isParticipant =
+                session.mentor_id === socket.user.id ||
+                session.student_id === socket.user.id
+
+            if (!isParticipant) {
+                return callback?.({
+                    success: false,
+                    message: 'You are not a participant in this session.',
+                })
+            }
+
+            if (session.status !== 'active') {
+                return callback?.({
+                    success: false,
+                    message: 'The workspace is available only during active sessions.',
+                })
+            }
+
+            // Load the saved workspace state
+            let { data: workspace, error: workspaceError } =
+                await socket.supabase
+                    .from('workspace_state')
+                    .select('code, language')
+                    .eq('session_id', sessionId)
+                    .maybeSingle()
+
+            if (workspaceError) {
+                console.error('Workspace loading failed:', workspaceError.message)
+
+                return callback?.({
+                    success: false,
+                    message: 'Unable to load saved workspace.',
+                })
+            }
+
+            // Create initial state if this workspace has never been saved
+            if (!workspace) {
+                const { data: newWorkspace, error: insertError } =
+                    await socket.supabase
+                        .from('workspace_state')
+                        .insert({ session_id: sessionId })
+                        .select('code, language')
+                        .single()
+
+                if (insertError) {
+                    // Another participant may have created it simultaneously
+                    if (insertError.code === '23505') {
+                        const { data: existingWorkspace, error: fetchError } =
+                            await socket.supabase
+                                .from('workspace_state')
+                                .select('code, language')
+                                .eq('session_id', sessionId)
+                                .single()
+
+                        if (fetchError || !existingWorkspace) {
+                            return callback?.({
+                                success: false,
+                                message: 'Unable to load workspace state.',
+                            })
+                        }
+
+                        workspace = existingWorkspace
+                    } else {
+                        console.error('Workspace initialization failed:', insertError.message)
+
+                        return callback?.({
+                            success: false,
+                            message: 'Unable to initialize workspace.',
+                        })
+                    }
+                } else {
+                    workspace = newWorkspace
+                }
+            }
+
+            // Leave any previously joined workspace
+            if (socket.workspaceSessionId) {
+                socket.leave(`workspace:${socket.workspaceSessionId}`)
+            }
+
+            const room = `workspace:${session.id}`
+
+            await socket.join(room)
+            socket.workspaceSessionId = session.id
+
+            // Send saved code and language to this participant
+            socket.emit('workspace:state', {
+                code: workspace.code,
+                language: workspace.language,
+            })
+
+            return callback?.({
+                success: true,
+                message: 'Joined workspace successfully.',
+                sessionId: session.id,
+            })
+
+        } catch (error) {
+            console.error('Workspace joining error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to join workspace.',
+            })
+        }
+    })
+
+    // Receive and broadcast collaborative code changes
+    socket.on('workspace:code-change', async ({ code }, callback) => {
+        try {
+            const sessionId = socket.workspaceSessionId
+
+            if (!sessionId) {
+                return callback?.({
+                    success: false,
+                    message: 'Join a workspace before editing.',
+                })
+            }
+
+            if (typeof code !== 'string' || code.length > 100000) {
+                return callback?.({
+                    success: false,
+                    message: 'Invalid code content.',
+                })
+            }
+
+            // Verify that the session is still active
+            const { data: session, error: sessionError } =
+                await socket.supabase
+                    .from('sessions')
+                    .select('id, mentor_id, student_id, status')
+                    .eq('id', sessionId)
+                    .single()
+
+            if (
+                sessionError ||
+                !session ||
+                session.status !== 'active' ||
+                (
+                    session.mentor_id !== socket.user.id &&
+                    session.student_id !== socket.user.id
+                )
+            ) {
+                socket.leave(`workspace:${sessionId}`)
+                socket.workspaceSessionId = null
+
+                return callback?.({
+                    success: false,
+                    message: 'Workspace access is no longer available.',
+                })
+            }
+
+            // Persist the latest code in PostgreSQL
+            const { error: saveError } = await socket.supabase
+                .from('workspace_state')
+                .update({
+                    code,
+                    updated_by: socket.user.id,
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('session_id', sessionId)
+
+            if (saveError) {
+                console.error('Workspace save failed:', saveError.message)
+
+                return callback?.({
+                    success: false,
+                    message: 'Unable to save code. Please try again.',
+                })
+            }
+
+            // Broadcast only after successfully saving
+            socket.to(`workspace:${sessionId}`).emit(
+                'workspace:code-update',
+                {
+                    code,
+                    userId: socket.user.id,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('Code synchronization error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to synchronize code.',
+            })
+        }
+    })
+
+    // Synchronize programming language selection
+    socket.on('workspace:language-change', async ({ language }, callback) => {
+        try {
+            const allowedLanguages = [
+                'javascript',
+                'python',
+                'java',
+                'cpp',
+                'c',
+                'typescript',
+                'html',
+                'css',
+                'json',
+            ]
+
+            const sessionId = socket.workspaceSessionId
+
+            if (!sessionId) {
+                return callback?.({
+                    success: false,
+                    message: 'Join a workspace before changing languages.',
+                })
+            }
+
+            if (!allowedLanguages.includes(language)) {
+                return callback?.({
+                    success: false,
+                    message: 'Unsupported programming language.',
+                })
+            }
+
+            // Verify that the session is still active and the user is a participant
+            const { data: session, error: sessionError } =
+                await socket.supabase
+                    .from('sessions')
+                    .select('id, mentor_id, student_id, status')
+                    .eq('id', sessionId)
+                    .single()
+
+            if (
+                sessionError ||
+                !session ||
+                session.status !== 'active' ||
+                (
+                    session.mentor_id !== socket.user.id &&
+                    session.student_id !== socket.user.id
+                )
+            ) {
+                socket.leave(`workspace:${sessionId}`)
+                socket.workspaceSessionId = null
+
+                return callback?.({
+                    success: false,
+                    message: 'Workspace access is no longer available.',
+                })
+            }
+
+            // Persist the selected programming language
+            const { error: saveError } = await socket.supabase
+                .from('workspace_state')
+                .update({
+                    language,
+                    updated_by: socket.user.id,
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('session_id', sessionId)
+
+            if (saveError) {
+                console.error('Language save failed:', saveError.message)
+
+                return callback?.({
+                    success: false,
+                    message: 'Unable to save programming language.',
+                })
+            }
+
+            // Notify the other participant after saving
+            socket.to(`workspace:${sessionId}`).emit(
+                'workspace:language-update',
+                {
+                    language,
+                    userId: socket.user.id,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('Language synchronization error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to synchronize programming language.',
+            })
+        }
+    })
+
+    // Leave the collaborative workspace
+    socket.on('workspace:leave', (callback) => {
+        try {
+            const sessionId = socket.workspaceSessionId
+
+            if (sessionId) {
+                socket.leave(`workspace:${sessionId}`)
+                socket.workspaceSessionId = null
+            }
+
+            return callback?.({
+                success: true,
+                message: 'Workspace left successfully.',
+            })
+
+        } catch (error) {
+            console.error('Workspace leaving error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to leave workspace.',
+            })
+        }
+    })
 
     socket.on('disconnect', () => {
         console.log(`Socket disconnected: ${socket.user.id}`)
