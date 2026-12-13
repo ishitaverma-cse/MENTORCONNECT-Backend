@@ -188,6 +188,24 @@ io.on('connection', (socket) => {
                 }
             }
 
+            // Load the latest 100 chat messages for this session
+            const { data: messages, error: messagesError } =
+                await socket.supabase
+                    .from('messages')
+                    .select('id, session_id, sender_id, content, message_type, created_at')
+                    .eq('session_id', sessionId)
+                    .order('created_at', { ascending: false })
+                    .limit(100)
+
+            if (messagesError) {
+                console.error('Chat history loading failed:', messagesError.message)
+
+                return callback?.({
+                    success: false,
+                    message: 'Unable to load chat history.',
+                })
+            }
+
             // Leave any previously joined workspace
             if (socket.workspaceSessionId) {
                 socket.leave(`workspace:${socket.workspaceSessionId}`)
@@ -204,6 +222,11 @@ io.on('connection', (socket) => {
                 language: workspace.language,
             })
 
+            // Send chat history in chronological order
+            socket.emit('chat:history', {
+                messages: messages.reverse(),
+            })
+
             return callback?.({
                 success: true,
                 message: 'Joined workspace successfully.',
@@ -216,6 +239,104 @@ io.on('connection', (socket) => {
             return callback?.({
                 success: false,
                 message: 'Unable to join workspace.',
+            })
+        }
+    })
+
+    // Send and broadcast chat messages
+    socket.on('chat:send', async ({ content }, callback) => {
+        try {
+            const sessionId = socket.workspaceSessionId
+
+            if (!sessionId) {
+                return callback?.({
+                    success: false,
+                    message: 'Join a workspace before sending messages.',
+                })
+            }
+
+            // Validate message content
+            if (typeof content !== 'string') {
+                return callback?.({
+                    success: false,
+                    message: 'Invalid message content.',
+                })
+            }
+
+            const trimmedContent = content.trim()
+
+            if (!trimmedContent || trimmedContent.length > 5000) {
+                return callback?.({
+                    success: false,
+                    message: 'Message must contain between 1 and 5000 characters.',
+                })
+            }
+
+            // Verify that the session is still active
+            const { data: session, error: sessionError } =
+                await socket.supabase
+                    .from('sessions')
+                    .select('id, mentor_id, student_id, status')
+                    .eq('id', sessionId)
+                    .single()
+
+            if (
+                sessionError ||
+                !session ||
+                session.status !== 'active' ||
+                (
+                    session.mentor_id !== socket.user.id &&
+                    session.student_id !== socket.user.id
+                )
+            ) {
+                socket.leave(`workspace:${sessionId}`)
+                socket.workspaceSessionId = null
+
+                return callback?.({
+                    success: false,
+                    message: 'Chat access is no longer available.',
+                })
+            }
+
+            // Save the message in PostgreSQL
+            const { data: message, error: saveError } =
+                await socket.supabase
+                    .from('messages')
+                    .insert({
+                        session_id: sessionId,
+                        sender_id: socket.user.id,
+                        content: trimmedContent,
+                        message_type: 'user',
+                    })
+                    .select('id, session_id, sender_id, content, message_type, created_at')
+                    .single()
+
+            if (saveError) {
+                console.error('Chat message save failed:', saveError.message)
+
+                return callback?.({
+                    success: false,
+                    message: 'Unable to send message. Please try again.',
+                })
+            }
+
+            // Broadcast the saved message to both participants
+            io.to(`workspace:${sessionId}`).emit(
+                'chat:new-message',
+                { message }
+            )
+
+            return callback?.({
+                success: true,
+                message,
+            })
+
+        } catch (error) {
+            console.error('Chat sending error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to send message.',
             })
         }
     })
