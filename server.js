@@ -84,6 +84,52 @@ io.use(async (socket, next) => {
 
 // Authenticated Socket Connections
 io.on('connection', (socket) => {
+
+    // Validate access to an active video call session
+    const validateCallSession = async () => {
+        const sessionId = socket.workspaceSessionId
+
+        if (!sessionId) {
+            return {
+                success: false,
+                message: 'Join a workspace before starting a video call.',
+            }
+        }
+
+        const { data: session, error } = await socket.supabase
+            .from('sessions')
+            .select('id, mentor_id, student_id, status')
+            .eq('id', sessionId)
+            .single()
+
+        if (
+            error ||
+            !session ||
+            session.status !== 'active' ||
+            (
+                session.mentor_id !== socket.user.id &&
+                session.student_id !== socket.user.id
+            )
+        ) {
+            return {
+                success: false,
+                message: 'Video call access is unavailable.',
+            }
+        }
+
+        const recipientId =
+            session.mentor_id === socket.user.id
+                ? session.student_id
+                : session.mentor_id
+
+        return {
+            success: true,
+            sessionId,
+            recipientId,
+            isMentor: session.mentor_id === socket.user.id,
+        }
+    }
+
     console.log(`Authenticated socket connected: ${socket.user.id}`)
 
     // Join an authorized collaborative workspace
@@ -239,6 +285,270 @@ io.on('connection', (socket) => {
             return callback?.({
                 success: false,
                 message: 'Unable to join workspace.',
+            })
+        }
+    })
+
+    // Send a video call invitation to the other session participant
+    socket.on('call:request', async (callback) => {
+        try {
+            const access = await validateCallSession()
+
+            if (!access.success) {
+                return callback?.(access)
+            }
+
+            socket.to(`workspace:${access.sessionId}`).emit(
+                'call:request',
+                {
+                    senderId: socket.user.id,
+                    recipientId: access.recipientId,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('Call request error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to send video call request.',
+            })
+        }
+    })
+
+    // Accept an incoming video call invitation
+    socket.on('call:accept', async (callback) => {
+        try {
+            const access = await validateCallSession()
+
+            if (!access.success) {
+                return callback?.(access)
+            }
+
+            socket.to(`workspace:${access.sessionId}`).emit(
+                'call:accept',
+                {
+                    senderId: socket.user.id,
+                    recipientId: access.recipientId,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('Call acceptance error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to accept video call.',
+            })
+        }
+    })
+
+    // Decline an incoming video call invitation
+    socket.on('call:decline', async (callback) => {
+        try {
+            const access = await validateCallSession()
+
+            if (!access.success) {
+                return callback?.(access)
+            }
+
+            socket.to(`workspace:${access.sessionId}`).emit(
+                'call:decline',
+                {
+                    senderId: socket.user.id,
+                    recipientId: access.recipientId,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('Call decline error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to decline video call.',
+            })
+        }
+    })
+
+    // End the video call for both participants (Mentor only)
+    socket.on('call:end', async (callback) => {
+        try {
+            const validation = await validateCallSession()
+
+            if (!validation.success) {
+                return callback?.(validation)
+            }
+
+            if (!validation.isMentor) {
+                return callback?.({
+                    success: false,
+                    message: 'Only the mentor can end the video call.',
+                })
+            }
+
+            const { sessionId, recipientId } = validation
+
+            socket.to(`workspace:${sessionId}`).emit('call:end', {
+                senderId: socket.user.id,
+                recipientId,
+            })
+
+            return callback?.({ success: true })
+        } catch (error) {
+            console.error('Call end error:', error)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to end the video call.',
+            })
+        }
+    })
+
+    // Leave the video call (available to both participants)
+    socket.on('call:leave', async (callback) => {
+        try {
+            const validation = await validateCallSession()
+
+            if (!validation.success) {
+                return callback?.(validation)
+            }
+
+            const { sessionId, recipientId } = validation
+
+            socket.to(`workspace:${sessionId}`).emit('call:leave', {
+                senderId: socket.user.id,
+                recipientId,
+            })
+
+            return callback?.({ success: true })
+        } catch (error) {
+            console.error('Call leave error:', error)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to leave the video call.',
+            })
+        }
+    })
+
+    // Send WebRTC offer to the other session participant
+    socket.on('call:offer', async ({ offer }, callback) => {
+        try {
+            const access = await validateCallSession()
+
+            if (!access.success) {
+                return callback?.(access)
+            }
+
+            if (!offer || offer.type !== 'offer' || !offer.sdp) {
+                return callback?.({
+                    success: false,
+                    message: 'Invalid video call offer.',
+                })
+            }
+
+            socket.to(`workspace:${access.sessionId}`).emit(
+                'call:offer',
+                {
+                    offer,
+                    senderId: socket.user.id,
+                    recipientId: access.recipientId,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('WebRTC offer error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to send video call offer.',
+            })
+        }
+    })
+
+    // Send WebRTC answer to the other session participant
+    socket.on('call:answer', async ({ answer }, callback) => {
+        try {
+            const access = await validateCallSession()
+
+            if (!access.success) {
+                return callback?.(access)
+            }
+
+            if (!answer || answer.type !== 'answer' || !answer.sdp) {
+                return callback?.({
+                    success: false,
+                    message: 'Invalid video call answer.',
+                })
+            }
+
+            socket.to(`workspace:${access.sessionId}`).emit(
+                'call:answer',
+                {
+                    answer,
+                    senderId: socket.user.id,
+                    recipientId: access.recipientId,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('WebRTC answer error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to send video call answer.',
+            })
+        }
+    })
+
+    // Exchange WebRTC ICE candidates 
+    // ICE candidates help the two browsers discover a network path through which they can communicate.
+    socket.on('call:ice-candidate', async ({ candidate }, callback) => {
+        try {
+            const access = await validateCallSession()
+
+            if (!access.success) {
+                return callback?.(access)
+            }
+
+            if (
+                !candidate ||
+                typeof candidate !== 'object' ||
+                typeof candidate.candidate !== 'string'
+            ) {
+                return callback?.({
+                    success: false,
+                    message: 'Invalid ICE candidate.',
+                })
+            }
+
+            socket.to(`workspace:${access.sessionId}`).emit(
+                'call:ice-candidate',
+                {
+                    candidate,
+                    senderId: socket.user.id,
+                    recipientId: access.recipientId,
+                }
+            )
+
+            return callback?.({ success: true })
+
+        } catch (error) {
+            console.error('ICE candidate error:', error.message)
+
+            return callback?.({
+                success: false,
+                message: 'Unable to exchange ICE candidate.',
             })
         }
     })
