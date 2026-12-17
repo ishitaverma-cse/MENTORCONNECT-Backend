@@ -589,7 +589,6 @@ io.on('connection', (socket) => {
                     .select('id, mentor_id, student_id, status')
                     .eq('id', sessionId)
                     .single()
-
             if (
                 sessionError ||
                 !session ||
